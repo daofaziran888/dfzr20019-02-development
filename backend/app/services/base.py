@@ -15,6 +15,13 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # 领域服务需要同时读写的辅助模块（例如采集计划的版本表）。
+    AUX_MODULES: tuple[str, ...] = ()
+
+    def _after_write(
+        self, entry: dict[str, Any], records: dict[str, list[dict[str, Any]]]
+    ) -> None:
+        """在写入事务内追加辅助记录；默认无需额外动作。"""
 
     def list_entries(
         self,
@@ -42,11 +49,17 @@ class BaseModuleService:
         return rows[start:start + size], total
 
     def get_entry(self, entry_id: int) -> dict[str, Any] | None:
-        return store.find(self.MODULE, entry_id)
+        for row in store.rows(self.MODULE):
+            if row.get("id") == entry_id:
+                return row
+        return None
 
     def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-        with store.edit(self.MODULE):
-            return self._create_entry(values)
+        with store.edit(self.MODULE, *self.AUX_MODULES) as records:
+            result = self._create_entry(values)
+            if result[0] is not None:
+                self._after_write(result[0], records)
+            return result
 
     def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
         missing = [
@@ -64,9 +77,26 @@ class BaseModuleService:
         rows.append(entry)
         return entry, []
 
+    def update_entry(
+        self, entry_id: int, values: dict[str, Any]
+    ) -> tuple[dict[str, Any] | None, list[str]]:
+        """按字段更新模块记录；采集计划会因此追加新版本。"""
+        with store.edit(self.MODULE, *self.AUX_MODULES) as records:
+            entry = self.get_entry(entry_id)
+            if entry is None:
+                return None, [f"{self.ENTITY} {entry_id} 不存在或已归档"]
+            for field in self.LIST_FIELDS:
+                if field in values:
+                    entry[field] = values[field]
+            self._after_write(entry, records)
+            return entry, []
+
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
-        with store.edit(self.MODULE):
-            return self._run_action(entry_id, action)
+        with store.edit(self.MODULE, *self.AUX_MODULES) as records:
+            result = self._run_action(entry_id, action)
+            if result[0] is not None:
+                self._after_write(result[0], records)
+            return result
 
     def _run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)

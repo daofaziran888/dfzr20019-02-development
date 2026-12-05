@@ -28,22 +28,63 @@ class Store:
             )
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=10)
+        return sqlite3.connect(self.path, timeout=10, isolation_level=None)
 
     @contextmanager
-    def edit(self, module):
-        with closing(self.connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
-            try:
-                yield
+    def edit(self, *modules):
+        """Open one immediate write transaction for one or more modules.
+
+        Cross-module operations (for example checking readings while creating a
+        backfill order) must share this transaction, otherwise a gateway write
+        and an operator dispatch can both pass their own existence check.
+        """
+        if not modules:
+            raise ValueError("edit() 至少需要一个模块")
+        active = self.active.get()
+        if active is not None:
+            # 已被外层事务包含：直接复用同一快照，避免同一线程重复加写锁。
+            db, records = active
+            missing = [module for module in modules if module not in records]
+            for module in missing:
                 db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
+                    "INSERT OR IGNORE INTO modules(name, records) VALUES (?,?)",
+                    (module, "[]"),
                 )
-            finally:
-                self.active.reset(token)
+                records[module] = self.read(db, module)
+            yield records
+            return
+        with closing(self.connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            records = {}
+            try:
+                for module in modules:
+                    # Modules added after the first start-up do not have a seed
+                    # row yet; create it inside the same transaction so the
+                    # write at the end is never silently lost.
+                    db.execute(
+                        "INSERT OR IGNORE INTO modules(name, records) VALUES (?,?)",
+                        (module, "[]"),
+                    )
+                    records[module] = self.read(db, module)
+                token = self.active.set((db, records))
+                committed = False
+                try:
+                    yield records
+                    for module in modules:
+                        db.execute(
+                            "UPDATE modules SET records=? WHERE name=?",
+                            (json.dumps(records[module], ensure_ascii=False), module),
+                        )
+                    db.execute("COMMIT")
+                    committed = True
+                finally:
+                    self.active.reset(token)
+                    if not committed and db.in_transaction:
+                        db.execute("ROLLBACK")
+            except BaseException:
+                if db.in_transaction and not committed:
+                    db.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def read(db, module):
@@ -52,16 +93,26 @@ class Store:
         ).fetchone()
         return json.loads(row[0]) if row else []
 
-    def module_names(self):
-        return sorted(SEED_ROWS)
-
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
-        with closing(self.connect()) as db:
+            db, records = active
+            if module in records:
+                return records[module]
             return self.read(db, module)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")
+            try:
+                return self.read(db, module)
+            finally:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+
+    def module_names(self):
+        with closing(self.connect()) as db:
+            return sorted(
+                name for (name,) in db.execute("SELECT name FROM modules")
+            )
 
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
